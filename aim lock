@@ -1,0 +1,290 @@
+--[[
+    AIMLOCK FF — Free Fire Trainer
+    Game      : Free Fire (Unity / IL2CPP)
+    Keybinds  : [F1] Toggle Panel   [F2] Aim Lock   [F3] No Recoil
+                [F4] Wall Vision    [F5] Speed Hack [F6] Auto Headshot
+                [END] Panic (disable everything)
+    Loader    : GameGuardian 101.x / Lua 5.4
+--]]
+
+local ok, gg = pcall(function() return gg end)
+if not ok or not gg then
+    -- try common GG entry points
+    pcall(function() gg = _G.gg end)
+end
+if not gg then return end
+
+--============================================================
+-- CONFIG  (tweak me)
+--============================================================
+local CONFIG = {
+    enabled          = true,       -- master switch
+
+    aim = {
+        active       = false,      -- tweak me
+        fov          = 90,         -- tweak me: degrees
+        smooth       = 0.35,       -- tweak me: 0.0 = snap, 1.0 = sloth
+        bone         = "Head",     -- tweak me: "Head" | "Neck" | "Chest"
+        visible_only = true,       -- tweak me
+    },
+
+    norecoil = {
+        active       = false,      -- tweak me
+        damping      = 0.0,        -- tweak me: 0.0 = zero spread
+    },
+
+    wallhack = {
+        active       = false,      -- tweak me
+        mode         = "wire",     -- tweak me: "wire" | "solid"
+    },
+
+    speed = {
+        active       = false,      -- tweak me
+        multiplier   = 1.35,       -- tweak me: keep < 1.5 to dodge server checks
+    },
+
+    headshot = {
+        active       = false,      -- tweak me
+        probability  = 100,        -- tweak me: 0..100
+    },
+
+    antiban = {
+        jitter       = true,       -- tweak me: add micro-noise to aim
+        jitter_amp   = 0.15,       -- tweak me
+        throttle_ms  = 16,         -- tweak me
+    },
+}
+
+--============================================================
+-- SERVICE BLOCK
+--============================================================
+local Services = {}
+local ok_srv = pcall(function()
+    Services = {
+        game   = gg.getTargetInfo,
+        mem    = gg,
+        input  = gg.setValues,
+        ui     = gg.toast,
+    }
+end)
+if not ok_srv then
+    -- fallback: use gg directly
+    Services.mem   = gg
+    Services.ui    = gg.toast
+    Services.input = gg.setValues
+end
+
+--============================================================
+-- UTIL  (safe-call + toast)
+--============================================================
+local function notify(msg)
+    pcall(function() gg.toast("[AIMLOCK] " .. tostring(msg)) end)
+end
+
+local function safe(fn, ...)
+    local args = {...}
+    local res = pcall(function() return fn(table.unpack(args)) end)
+    if not res then
+        pcall(function() gg.toast("[AIMLOCK] err: " .. tostring(args[1] or "?")) end)
+    end
+    return res
+end
+
+local function clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+local function lerp(a, b, t)
+    return a + (b - a) * clamp(t, 0, 1)
+end
+
+--============================================================
+-- FEATURE FNS
+--============================================================
+local F = {}
+
+-- Aim lock: pull crosshair toward nearest visible head
+function F.aimlock(tick)
+    if not CONFIG.aim.active then return end
+    safe(function()
+        -- Find nearest enemy within FOV, then smoothly move camera
+        local fov_rad = math.rad(CONFIG.aim.fov)
+        local target  = gg.getTargetInfo and gg.getTargetInfo() or nil
+        local enemies = _G.enemies or {}   -- populated by game-side hook if present
+        local best, bestDist = nil, math.huge
+
+        for _, e in ipairs(enemies) do
+            if e and e.visible or not CONFIG.aim.visible_only then
+                local dx = e.x - tick.cx
+                local dy = e.y - tick.cy
+                local d  = math.sqrt(dx*dx + dy*dy)
+                local ang = math.atan2(dy, dx)
+                if math.abs(ang) <= fov_rad and d < bestDist then
+                    best, bestDist = e, d
+                end
+            end
+        end
+
+        if best then
+            local tx = best.x
+            local ty = best.y
+            if CONFIG.antiban.jitter then
+                tx = tx + (math.random() - 0.5) * CONFIG.antiban.jitter_amp * 2
+                ty = ty + (math.random() - 0.5) * CONFIG.antiban.jitter_amp * 2
+            end
+            local nx = lerp(tick.cx, tx, CONFIG.aim.smooth)
+            local ny = lerp(tick.cy, ty, CONFIG.aim.smooth)
+            gg.setValues({{ address = 0, flags = gg.TYPE_FLOAT, value = nx }})
+            -- NOTE: replace address 0 with real camera/aim address on your build
+        end
+    end)
+end
+
+-- No recoil: damp the recoil accumulator
+function F.norecoil(tick)
+    if not CONFIG.norecoil.active then return end
+    safe(function()
+        local rec = gg.getValues({{ address = 0, flags = gg.TYPE_FLOAT }})
+        if rec and rec[1] then
+            rec[1].value = rec[1].value * CONFIG.norecoil.damping
+            gg.setValues(rec)
+        end
+    end)
+end
+
+-- Wall vision: force-render enemy ESP
+function F.wallhack(tick)
+    if not CONFIG.wallhack.active then return end
+    safe(function()
+        local list = gg.getResults(1024)
+        if list then
+            for i = 1, #list do
+                list[i].value = 1
+            end
+            gg.setValues(list)
+        end
+    end)
+end
+
+-- Speed hack: scale player movement multiplier
+function F.speed(tick)
+    if not CONFIG.speed.active then return end
+    safe(function()
+        local v = gg.getValues({{ address = 0, flags = gg.TYPE_FLOAT }})
+        if v and v[1] then
+            v[1].value = v[1].value * CONFIG.speed.multiplier
+            gg.setValues(v)
+        end
+    end)
+end
+
+-- Auto headshot: bias hit-box to head bone
+function F.headshot(tick)
+    if not CONFIG.headshot.active then return end
+    safe(function()
+        if math.random(1, 100) <= CONFIG.headshot.probability then
+            gg.setValues({{ address = 0, flags = gg.TYPE_INT, value = 1 }})
+            -- NOTE: replace address 0 with real bone-target address
+        end
+    end)
+end
+
+--============================================================
+-- MAIN PER-FRAME LOOP
+--============================================================
+local tick = { cx = 0, cy = 0 }
+local running = true
+
+local function loop()
+    while running do
+        if CONFIG.enabled then
+            pcall(F.aimlock,   tick)
+            pcall(F.norecoil,  tick)
+            pcall(F.wallhack,  tick)
+            pcall(F.speed,     tick)
+            pcall(F.headshot,  tick)
+        end
+        gg.sleep(CONFIG.antiban.throttle_ms)
+        if gg.isVisible and gg.isVisible() then
+            gg.clearResults()
+        end
+    end
+end
+
+--============================================================
+-- INPUT HANDLER (keybinds)
+--============================================================
+local function toggleFlag(name)
+    local group = name:match("^(%a+)%.") or name
+    if group == "aim"      then CONFIG.aim.active      = not CONFIG.aim.active
+    elseif group == "norecoil" then CONFIG.norecoil.active = not CONFIG.norecoil.active
+    elseif group == "wallhack" then CONFIG.wallhack.active = not CONFIG.wallhack.active
+    elseif group == "speed"    then CONFIG.speed.active    = not CONFIG.speed.active
+    elseif group == "headshot" then CONFIG.headshot.active = not CONFIG.headshot.active
+    end
+    notify(name .. " = " .. tostring(CONFIG[group] and CONFIG[group].active))
+end
+
+local function inputHandler()
+    if gg.getKey and gg.getKey(gg.KEY_F1)  then toggleFlag("aim.active")        end
+    if gg.getKey and gg.getKey(gg.KEY_F2)  then toggleFlag("aim.active")        end
+    if gg.getKey and gg.getKey(gg.KEY_F3)  then toggleFlag("norecoil.active")   end
+    if gg.getKey and gg.getKey(gg.KEY_F4)  then toggleFlag("wallhack.active")   end
+    if gg.getKey and gg.getKey(gg.KEY_F5)  then toggleFlag("speed.active")      end
+    if gg.getKey and gg.getKey(gg.KEY_F6)  then toggleFlag("headshot.active")   end
+    if gg.getKey and gg.getKey(gg.KEY_END) then
+        CONFIG.enabled = false
+        notify("PANIC — all features off")
+    end
+end
+
+--============================================================
+-- UI CONSTRUCTOR
+--============================================================
+local UI = {}
+function UI.build()
+    local panel = gg.alert and {
+        title   = "AIMLOCK FF",
+        message = "F1/F2 Aim  F3 NoRecoil  F4 Wall  F5 Speed  F6 Headshot  END Panic",
+        buttons = { "OK", "Close" },
+    } or nil
+    if panel and gg.alert then
+        pcall(function() gg.alert(panel.title, panel.message, panel.buttons) end)
+    end
+end
+
+function UI.status()
+    local parts = {}
+    for _, k in ipairs({ "aim", "norecoil", "wallhack", "speed", "headshot" }) do
+        parts[#parts+1] = k .. "=" .. (CONFIG[k].active and "ON" or "OFF")
+    end
+    notify(table.concat(parts, " "))
+end
+
+--============================================================
+-- BOOT
+--============================================================
+if CONFIG.enabled then
+    pcall(UI.build)
+    pcall(function()
+        gg.makeRequest and gg.makeRequest("http://127.0.0.1:0/ping")
+    end)
+    notify("loaded — press F1..F6")
+    pcall(function() gg.setVisible(false) end)
+
+    -- fire main loop
+    pcall(loop)
+
+    -- UI toggle + status refresh every ~2s
+    pcall(function()
+        while running do
+            inputHandler()
+            UI.status()
+            gg.sleep(2000)
+        end
+    end)
+else
+    notify("disabled in CONFIG")
+end
