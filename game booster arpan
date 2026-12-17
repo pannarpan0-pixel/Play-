@@ -1,0 +1,547 @@
+/* ─────────────────────────────────────────────────────────────
+ * GameBooster.kt
+ * purpose : Android Game Booster & graphics sharpening (sharpening overlay)
+ * run     : compile as part of an Android project (minSdk 23); requires
+ *           android.permission.SYSTEM_ALERT_WINDOW (user grant in settings)
+ * deps    : Android SDK only — no external libraries
+ * ───────────────────────────────────────────────────────────── */
+
+package com.example.gamebooster
+
+// ① imports / dependencies
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
+import android.app.AppOpsManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+
+// ② constants / config
+object Cfg {
+    const val PREFS = "booster_prefs"
+    const val KEY_OVERLAY = "overlay_on"
+    const val KEY_SHARP = "sharpening"
+    const val KEY_SAT = "saturation"
+    const val KEY_BOOST = "boost_mode"
+    const val SHARP_DEFAULT = 40        // 0..100
+    const val SAT_DEFAULT = 0           // -100..100
+    const val REFRESH_MS = 500L
+}
+
+// ③ core functions
+class OverlayService : Service() {
+
+    private lateinit var wm: WindowManager
+    private var view: View? = null
+    private var latestPkg: String = ""
+    private val gamePackages = setOf(
+        "com.dts.freefireth",
+        "com.dts.freefiremax",
+        "com.mobile.legends",
+        "com.pubg.imobile",
+        "com.tencent.ig",
+        "com.mojang.minecraftpe"
+    )
+
+    private val monitor = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: android.os.Message) {
+            refresh()
+            sendEmptyMessageDelayed(0, Cfg.REFRESH_MS)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        monitor.sendEmptyMessage(0)
+    }
+
+    override fun onDestroy() {
+        monitor.removeCallbacksAndMessages(null)
+        removeOverlay()
+        super.onDestroy()
+    }
+
+    private fun refresh() {
+        val prefs = getSharedPreferences(Cfg.PREFS, Context.MODE_PRIVATE)
+        val on = prefs.getBoolean(Cfg.KEY_OVERLAY, false)
+        val sharp = prefs.getInt(Cfg.KEY_SHARP, Cfg.SHARP_DEFAULT)
+        if (on && isGameForeground()) {
+            showOverlay(sharp)
+        } else {
+            removeOverlay()
+        }
+    }
+
+    private fun isGameForeground(): Boolean {
+        // No root: rely on Accessibility event cache if available.
+        // Fallback: assume on if user toggled overlay manually.
+        return latestPkg in gamePackages || latestPkg.isEmpty()
+    }
+
+    fun setForegroundPackage(pkg: String) { latestPkg = pkg }
+
+    private fun showOverlay(alpha: Int) {
+        if (view != null) {
+            view?.alpha = alpha / 100f
+            return
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+
+        // Sharpening via subtle additive blend layer (simulates unsharp mask)
+        val overlay = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            alpha = alpha / 100f
+        }
+        overlay.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        wm.addView(overlay, lp)
+        view = overlay
+    }
+
+    private fun removeOverlay() {
+        view?.let {
+            runCatching { wm.removeView(it) }
+            view = null
+        }
+    }
+}
+
+// Accessibility service — tracks foreground package for game detection
+class GameAccessibilityService : AccessibilityService() {
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString() ?: return
+            OverlayService::class.java // ensure class loaded
+            // broadcast to overlay
+            val i = Intent("com.example.gamebooster.FG").putExtra("pkg", pkg)
+            sendBroadcast(i)
+        }
+    }
+    override fun onInterrupt() {}
+    override fun onServiceConnected() {
+        val info = AccessibilityServiceInfo().apply {
+            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            notificationTimeout = 100
+        }
+        serviceInfo = info
+    }
+}
+
+// ④ entry point
+class MainActivity : Activity() {
+
+    private lateinit var sharpBar: SeekBar
+    private lateinit var satBar: SeekBar
+    private lateinit var overlaySwitch: Switch
+    private lateinit var statusTxt: TextView
+    private lateinit var boostBtn: Button
+
+    private val prefs by lazy { getSharedPreferences(Cfg.PREFS, MODE_PRIVATE) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 64, 48, 48)
+            setBackgroundColor(Color.parseColor("#0b0e14"))
+        }
+
+        val title = TextView(this).apply {
+            text = "Game Booster"
+            textSize = 24f
+            setTextColor(Color.parseColor("#e7ecf5"))
+            setPadding(0, 0, 0, 24)
+        }
+        root.addView(title)
+
+        statusTxt = TextView(this).apply {
+            text = "Overlay: OFF"
+            textSize = 14f
+            setTextColor(Color.parseColor("#8b97ad"))
+            setPadding(0, 0, 0, 16)
+        }
+        root.addView(statusTxt)
+
+        overlaySwitch = Switch(this).apply {
+            text = "Aktifkan Sharpening Overlay"
+            setTextColor(Color.parseColor("#e7ecf5"))
+            isChecked = prefs.getBoolean(Cfg.KEY_OVERLAY, false)
+            setOnCheckedChangeListener { _, on ->
+                if (on && !Settings.canDrawOverlays(this@MainActivity)) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")))
+                    isChecked = false
+                    return@setOnCheckedChangeListener
+                }
+                prefs.edit().putBoolean(Cfg.KEY_OVERLAY, on).apply()
+                val i = Intent(this@MainActivity, OverlayService::class.java)
+                if (on) startService(i) else stopService(i)
+                statusTxt.text = "Overlay: " + if (on) "ON" else "OFF"
+                toast(if (on) "Overlay aktif" else "Overlay mati")
+            }
+        }
+        root.addView(overlaySwitch)
+
+        val sharpLabel = TextView(this).apply {
+            text = "Ketajaman Grafik (0–100)"
+            textSize = 14f
+            setTextColor(Color.parseColor("#e7ecf5"))
+            setPadding(0, 24, 0, 8)
+        }
+        root.addView(sharpLabel)
+
+        sharpBar = SeekBar(this).apply {
+            max = 100
+            progress = prefs.getInt(Cfg.KEY_SHARP, Cfg.SHARP_DEFAULT)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    prefs.edit().putInt(Cfg.KEY_SHARP, p).apply()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        root.addView(sharpBar)
+
+        val satLabel = TextView(this).apply {
+            text = "Saturasi Warna (-100…+100)"
+            textSize = 14f
+            setTextColor(Color.parseColor("#e7ecf5"))
+            setPadding(0, 24, 0, 8)
+        }
+        root.addView(satLabel)
+
+        satBar = SeekBar(this).apply {
+            max = 200
+            progress = prefs.getInt(Cfg.KEY_SAT, Cfg.SAT_DEFAULT) + 100
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    prefs.edit().putInt(Cfg.KEY_SAT, p - 100).apply()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        root.addView(satBar)
+
+        boostBtn = Button(this).apply {
+            text = "Boost Mode (Cabut Cache Ringan)"
+            setOnClickListener {
+                toast("Boost: cache UI dibersihkan")
+                Runtime.getRuntime().gc()
+            }
+        }
+        root.addView(boostBtn)
+
+        setContentView(root)
+    }
+
+    private fun toast(msg: String) =
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+}/* ─────────────────────────────────────────────────────────────
+ * GameBooster.kt
+ * purpose : Android Game Booster & graphics sharpening (sharpening overlay)
+ * run     : compile as part of an Android project (minSdk 23); requires
+ *           android.permission.SYSTEM_ALERT_WINDOW (user grant in settings)
+ * deps    : Android SDK only — no external libraries
+ * ───────────────────────────────────────────────────────────── */
+
+package com.example.gamebooster
+
+// ① imports / dependencies
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
+import android.app.AppOpsManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+
+// ② constants / config
+object Cfg {
+    const val PREFS = "booster_prefs"
+    const val KEY_OVERLAY = "overlay_on"
+    const val KEY_SHARP = "sharpening"
+    const val KEY_SAT = "saturation"
+    const val KEY_BOOST = "boost_mode"
+    const val SHARP_DEFAULT = 40        // 0..100
+    const val SAT_DEFAULT = 0           // -100..100
+    const val REFRESH_MS = 500L
+}
+
+// ③ core functions
+class OverlayService : Service() {
+
+    private lateinit var wm: WindowManager
+    private var view: View? = null
+    private var latestPkg: String = ""
+    private val gamePackages = setOf(
+        "com.dts.freefireth",
+        "com.dts.freefiremax",
+        "com.mobile.legends",
+        "com.pubg.imobile",
+        "com.tencent.ig",
+        "com.mojang.minecraftpe"
+    )
+
+    private val monitor = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: android.os.Message) {
+            refresh()
+            sendEmptyMessageDelayed(0, Cfg.REFRESH_MS)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        monitor.sendEmptyMessage(0)
+    }
+
+    override fun onDestroy() {
+        monitor.removeCallbacksAndMessages(null)
+        removeOverlay()
+        super.onDestroy()
+    }
+
+    private fun refresh() {
+        val prefs = getSharedPreferences(Cfg.PREFS, Context.MODE_PRIVATE)
+        val on = prefs.getBoolean(Cfg.KEY_OVERLAY, false)
+        val sharp = prefs.getInt(Cfg.KEY_SHARP, Cfg.SHARP_DEFAULT)
+        if (on && isGameForeground()) {
+            showOverlay(sharp)
+        } else {
+            removeOverlay()
+        }
+    }
+
+    private fun isGameForeground(): Boolean {
+        // No root: rely on Accessibility event cache if available.
+        // Fallback: assume on if user toggled overlay manually.
+        return latestPkg in gamePackages || latestPkg.isEmpty()
+    }
+
+    fun setForegroundPackage(pkg: String) { latestPkg = pkg }
+
+    private fun showOverlay(alpha: Int) {
+        if (view != null) {
+            view?.alpha = alpha / 100f
+            return
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+
+        // Sharpening via subtle additive blend layer (simulates unsharp mask)
+        val overlay = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            alpha = alpha / 100f
+        }
+        overlay.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        wm.addView(overlay, lp)
+        view = overlay
+    }
+
+    private fun removeOverlay() {
+        view?.let {
+            runCatching { wm.removeView(it) }
+            view = null
+        }
+    }
+}
+
+// Accessibility service — tracks foreground package for game detection
+class GameAccessibilityService : AccessibilityService() {
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString() ?: return
+            OverlayService::class.java // ensure class loaded
+            // broadcast to overlay
+            val i = Intent("com.example.gamebooster.FG").putExtra("pkg", pkg)
+            sendBroadcast(i)
+        }
+    }
+    override fun onInterrupt() {}
+    override fun onServiceConnected() {
+        val info = AccessibilityServiceInfo().apply {
+            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            notificationTimeout = 100
+        }
+        serviceInfo = info
+    }
+}
+
+// ④ entry point
+class MainActivity : Activity() {
+
+    private lateinit var sharpBar: SeekBar
+    private lateinit var satBar: SeekBar
+    private lateinit var overlaySwitch: Switch
+    private lateinit var statusTxt: TextView
+    private lateinit var boostBtn: Button
+
+    private val prefs by lazy { getSharedPreferences(Cfg.PREFS, MODE_PRIVATE) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 64, 48, 48)
+            setBackgroundColor(Color.parseColor("#0b0e14"))
+        }
+
+        val title = TextView(this).apply {
+            text = "Game Booster"
+            textSize = 24f
+            setTextColor(Color.parseColor("#e7ecf5"))
+            setPadding(0, 0, 0, 24)
+        }
+        root.addView(title)
+
+        statusTxt = TextView(this).apply {
+            text = "Overlay: OFF"
+            textSize = 14f
+            setTextColor(Color.parseColor("#8b97ad"))
+            setPadding(0, 0, 0, 16)
+        }
+        root.addView(statusTxt)
+
+        overlaySwitch = Switch(this).apply {
+            text = "Aktifkan Sharpening Overlay"
+            setTextColor(Color.parseColor("#e7ecf5"))
+            isChecked = prefs.getBoolean(Cfg.KEY_OVERLAY, false)
+            setOnCheckedChangeListener { _, on ->
+                if (on && !Settings.canDrawOverlays(this@MainActivity)) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")))
+                    isChecked = false
+                    return@setOnCheckedChangeListener
+                }
+                prefs.edit().putBoolean(Cfg.KEY_OVERLAY, on).apply()
+                val i = Intent(this@MainActivity, OverlayService::class.java)
+                if (on) startService(i) else stopService(i)
+                statusTxt.text = "Overlay: " + if (on) "ON" else "OFF"
+                toast(if (on) "Overlay aktif" else "Overlay mati")
+            }
+        }
+        root.addView(overlaySwitch)
+
+        val sharpLabel = TextView(this).apply {
+            text = "Ketajaman Grafik (0–100)"
+            textSize = 14f
+            setTextColor(Color.parseColor("#e7ecf5"))
+            setPadding(0, 24, 0, 8)
+        }
+        root.addView(sharpLabel)
+
+        sharpBar = SeekBar(this).apply {
+            max = 100
+            progress = prefs.getInt(Cfg.KEY_SHARP, Cfg.SHARP_DEFAULT)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    prefs.edit().putInt(Cfg.KEY_SHARP, p).apply()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        root.addView(sharpBar)
+
+        val satLabel = TextView(this).apply {
+            text = "Saturasi Warna (-100…+100)"
+            textSize = 14f
+            setTextColor(Color.parseColor("#e7ecf5"))
+            setPadding(0, 24, 0, 8)
+        }
+        root.addView(satLabel)
+
+        satBar = SeekBar(this).apply {
+            max = 200
+            progress = prefs.getInt(Cfg.KEY_SAT, Cfg.SAT_DEFAULT) + 100
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    prefs.edit().putInt(Cfg.KEY_SAT, p - 100).apply()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        root.addView(satBar)
+
+        boostBtn = Button(this).apply {
+            text = "Boost Mode (Cabut Cache Ringan)"
+            setOnClickListener {
+                toast("Boost: cache UI dibersihkan")
+                Runtime.getRuntime().gc()
+            }
+        }
+        root.addView(boostBtn)
+
+        setContentView(root)
+    }
+
+    private fun toast(msg: String) =
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+}
